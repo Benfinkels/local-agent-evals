@@ -514,12 +514,15 @@ def eval_tool_calling_once(
     extra_calls_rejected = 0
     details = []
     total_tps = []
+    total_tokens = []
     starved_any = False
 
     def _record_tps(res: dict):
         nonlocal starved_any
         if res["tps"] > 0:
             total_tps.append(res["tps"])
+        if res.get("eval_tokens"):
+            total_tokens.append(res["eval_tokens"])
         if res.get("starved"):
             starved_any = True
 
@@ -707,6 +710,7 @@ def eval_tool_calling_once(
         "abstention_score_pct": round((abstention_passed / abstention_total) * 100, 1),
         "extra_calls_rejected": extra_calls_rejected,
         "avg_tps": round(sum(total_tps) / len(total_tps), 2) if total_tps else 0.0,
+        "total_eval_tokens": sum(total_tokens),
         "starved": starved_any,
         "details": details,
     }
@@ -755,6 +759,7 @@ def eval_tool_calling(
         "abstention_score_pct": round((abstention_passed / abstention_total) * 100, 1),
         "extra_calls_rejected": sum(r["extra_calls_rejected"] for r in per_run),
         "avg_tps": round(sum(tps_vals) / len(tps_vals), 2) if tps_vals else 0.0,
+        "total_eval_tokens": sum(r.get("total_eval_tokens", 0) for r in per_run),
         "starved": any(r["starved"] for r in per_run),
         "per_run_scores": [
             {
@@ -923,11 +928,19 @@ def eval_self_healing_code(
         c2 = extract_code(t2["content"])
         r2 = run_code_tests(c2, PARSER_UNITTESTS, 10, f"{safe_name}_t2")
         t2_elapsed = t2["elapsed_sec"]
+        t2_tps = t2["tps"]
         t2_starved = t2["starved"]
+        t2_eval_tokens = t2["eval_tokens"]
+        c2_chars = len(c2)
+        c2_lines = len(c2.splitlines())
     else:
         r2 = r1
         t2_elapsed = 0.0
+        t2_tps = 0.0
         t2_starved = False
+        t2_eval_tokens = 0
+        c2_chars = 0
+        c2_lines = 0
 
     return {
         "turn1_passed": r1["passed"],
@@ -935,10 +948,17 @@ def eval_self_healing_code(
         "turn1_compiled": r1["compiled"],
         "turn1_elapsed_sec": t1["elapsed_sec"],
         "turn1_tps": t1["tps"],
+        "turn1_eval_tokens": t1["eval_tokens"],
+        "turn1_code_chars": len(c1),
+        "turn1_code_lines": len(c1.splitlines()),
         "turn1_starved": t1["starved"],
         "turn2_passed": r2["passed"],
         "turn2_score_pct": r2["score_pct"],
         "turn2_elapsed_sec": t2_elapsed,
+        "turn2_tps": t2_tps,
+        "turn2_eval_tokens": t2_eval_tokens,
+        "turn2_code_chars": c2_chars,
+        "turn2_code_lines": c2_lines,
         "turn2_starved": t2_starved,
         "healed_delta": r2["passed"] - r1["passed"],
     }
@@ -1038,6 +1058,9 @@ def eval_math_verification(
         "compiled": r1["compiled"],
         "elapsed_sec": t1["elapsed_sec"],
         "tps": t1["tps"],
+        "eval_tokens": t1["eval_tokens"],
+        "code_chars": len(code),
+        "code_lines": len(code.splitlines()),
         "starved": t1["starved"],
     }
 
