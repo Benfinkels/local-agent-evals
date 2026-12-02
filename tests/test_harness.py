@@ -294,6 +294,97 @@ def test_eval_tool_calling_12_cases_split_and_offload_verdict():
     assert classify_offload_readiness({"score_pct": 60.0, "starved": False}, {"turn1_starved": False, "turn2_starved": False}, {"starved": False}, 70.0) == "Net Frontier Tax"
 
 
+def test_eval_tool_calling_once_sums_eval_tokens_across_cases():
+    """total_eval_tokens should be the sum of every case's eval_tokens, so it can
+    be compared across models as a verbosity/cost signal alongside avg_tps."""
+    from unittest.mock import patch
+    from evals.runner import eval_tool_calling_once
+
+    def fake_response(*_a, **_kw):
+        return {"tps": 60.0, "elapsed_sec": 0.5, "eval_tokens": 40, "starved": False, "content": "no tool needed", "tool_calls": []}
+
+    with patch("evals.runner.ollama_chat", side_effect=fake_response):
+        tc = eval_tool_calling_once("mock-model")
+
+    assert tc["total_eval_tokens"] == 40 * tc["total"]
+
+
+def test_self_healing_records_per_turn_tokens_and_code_length():
+    """Turn 1/2 should each report eval_tokens + generated-code length (chars/lines),
+    and turn2_tps should be populated (it previously wasn't recorded at all)."""
+    from unittest.mock import patch
+    from evals.runner import eval_self_healing_code
+
+    buggy_code = (
+        "```python\n"
+        "def parse_hardware_identifiers(text: str) -> dict:\n"
+        "    return {'mac_address': None, 'serial_number': None, 'model_code': None}\n"
+        "```"
+    )
+    fixed_code = (
+        "```python\n"
+        "import re\n"
+        "KNOWN_MODELS = ['AW3423DW', 'RTX 4090', 'RTX 4080', 'WYZECP1', 'HERO12']\n"
+        "def parse_hardware_identifiers(text: str) -> dict:\n"
+        "    mac = None\n"
+        "    m = re.search(r'(?<![0-9A-Fa-f:-])([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5})(?![0-9A-Fa-f:-])', text)\n"
+        "    if m:\n"
+        "        parts = m.group(1).split(':' if ':' in m.group(1) else '-')\n"
+        "        mac = ':'.join(p.lower() for p in parts)\n"
+        "    serial = None\n"
+        "    sn = re.search(r'(?:^|\\s)(?:SN:|S/N:|Serial:|SN\\s)\\s*([A-Za-z0-9]{6,})[!.,]*', text)\n"
+        "    if sn:\n"
+        "        serial = sn.group(1)\n"
+        "    model = next((m for m in KNOWN_MODELS if m in text), None)\n"
+        "    return {'mac_address': mac, 'serial_number': serial, 'model_code': model}\n"
+        "```"
+    )
+    responses = iter([
+        {"tps": 50.0, "elapsed_sec": 1.0, "eval_tokens": 30, "starved": False, "content": buggy_code},
+        {"tps": 70.0, "elapsed_sec": 2.0, "eval_tokens": 120, "starved": False, "content": fixed_code},
+    ])
+    with patch("evals.runner.ollama_chat", side_effect=lambda *a, **kw: next(responses)):
+        sh = eval_self_healing_code("mock-model")
+
+    assert sh["turn1_passed"] < 10  # buggy solution, Turn 2 must have run
+    assert sh["turn1_eval_tokens"] == 30
+    assert sh["turn1_code_chars"] > 0 and sh["turn1_code_lines"] > 0
+    assert sh["turn2_eval_tokens"] == 120
+    assert sh["turn2_tps"] == 70.0
+    assert sh["turn2_code_chars"] > sh["turn1_code_chars"]  # the fixed solution is more verbose
+    assert sh["turn2_code_lines"] > sh["turn1_code_lines"]
+
+
+def test_math_verification_records_tokens_and_code_length():
+    from unittest.mock import patch
+    from evals.runner import eval_math_verification
+
+    ref_math = (
+        "```python\n"
+        "import math\n"
+        "def analyze_sensor_bayes(readings, z_threshold, prior_fault, sensitivity, false_pos_rate):\n"
+        "    n = len(readings)\n"
+        "    mu = sum(readings) / n\n"
+        "    sigma = math.sqrt(sum((x - mu) ** 2 for x in readings) / n)\n"
+        "    outliers = [x for x in readings if sigma and abs(x - mu) > z_threshold * sigma]\n"
+        "    clean = [x for x in readings if x not in outliers]\n"
+        "    k = len(outliers)\n"
+        "    clean_mean = round(sum(clean) / len(clean), 4) if clean else 0.0\n"
+        "    p = prior_fault\n"
+        "    for _ in range(k):\n"
+        "        p = (p * sensitivity) / (p * sensitivity + (1.0 - p) * false_pos_rate)\n"
+        "    return {'outlier_count': k, 'clean_mean': clean_mean, 'posterior_fault_prob': round(p, 6)}\n"
+        "```"
+    )
+    fake = {"tps": 55.0, "elapsed_sec": 1.5, "eval_tokens": 85, "starved": False, "content": ref_math}
+    with patch("evals.runner.ollama_chat", return_value=fake):
+        mv = eval_math_verification("mock-model")
+
+    assert mv["eval_tokens"] == 85
+    assert mv["code_chars"] > 0
+    assert mv["code_lines"] > 0
+
+
 def test_extra_unwanted_tool_call_is_rejected():
     """Negative fixture (per u/MongooseWonderful198): valid run_pytest + unwanted schedule_power_action must FAIL."""
     from unittest.mock import patch
